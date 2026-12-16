@@ -10,6 +10,7 @@ const { Readable } = require("node:stream");
 const packageInfo = require("../package.json");
 const {
   accioToOpenAI,
+  providerContextWindow, contextForModel, summaryBudget, isCompaction, applySummaryBudget, finishSummary,
   buildToolRepairRequest,
   extractImageRequest,
   findInvalidToolCalls,
@@ -22,6 +23,9 @@ const {
   sseResponse,
 } = require("./protocol.cjs");
 const {
+  MAX_BODY_BYTES,
+  decodeAccioBody,
+  readAccioJson,
   findAlibabaAuthorizationStatus,
   findGatewayStatus,
   forcedModelRoutingResponse,
@@ -82,6 +86,8 @@ const DEFAULT_CONFIG = {
   model: "gpt-4.1-mini",
   embeddingModel: "text-embedding-3-small",
   cachedModels: [],
+  contextOverrides: {},
+  summaryMaxTokens: 2000,
   modelsLastFetchedAt: "",
   apiKey: "",
   apiKeyConfigured: false,
@@ -103,6 +109,8 @@ const DEFAULT_CONFIG = {
 };
 
 let config = { ...DEFAULT_CONFIG };
+const profileFields = require("./profile-fields.json");
+let providerProfiles = [];
 let apiKey = "";
 let imageApiKey = "";
 let bridgeServer = null;
@@ -115,6 +123,12 @@ let alibabaAccountConnected = false;
 const execFileAsync = promisify(execFile);
 
 const allowMultipleInstances = Boolean(process.env.ACCIO_SWITCH_CAPTURE || process.env.ACCIO_SWITCH_SMOKE);
+// A smoke run must never use or modify the live profile, even if the live bridge is running.
+if (process.env.ACCIO_SWITCH_SMOKE) {
+  const profile = fs.mkdtempSync(path.join(app.getPath("temp"), "switch-smoke-"));
+  app.setPath("userData", profile);
+  app.setPath("sessionData", profile);
+}
 const singleInstanceLock = allowMultipleInstances || app.requestSingleInstanceLock();
 if (!singleInstanceLock) {
   app.quit();
@@ -146,63 +160,136 @@ function storagePaths() {
   };
 }
 
+function keyFile(profile, image = false) {
+  const address = normalizedBaseUrl(profile.baseUrl);
+  const scope = [profile.provider, address, image ? normalizedBaseUrl(profile.imageBaseUrl) || address : null];
+  const id = crypto.createHash("sha256").update(JSON.stringify(scope)).digest("hex");
+  return path.join(app.getPath("userData"), "provider-keys", id + ".bin");
+}
+
+function profileMetadata(value) {
+  return Object.fromEntries(profileFields.map(k => [k, value[k] ?? DEFAULT_CONFIG[k]]));
+}
+
+function rememberProfile(value) {
+  if (!normalizedBaseUrl(value.baseUrl)) return providerProfiles;
+  const id = keyFile(value);
+  return [profileMetadata(value), ...providerProfiles.filter(p => keyFile(p) !== id)];
+}
+
+function writeAtomic(file, data) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const temp = file + ".tmp";
+  fs.writeFileSync(temp, data);
+  fs.renameSync(temp, file);
+}
+
+function profileKey(value, image, replacement) {
+  const file = keyFile(value, image);
+  if (replacement) {
+    if (!normalizedBaseUrl(value.baseUrl)) throw new Error("请先填写 Base URL 再保存密钥");
+    if (!safeStorage.isEncryptionAvailable()) throw new Error("Windows secure storage is not available");
+    writeAtomic(file, safeStorage.encryptString(replacement));
+    return replacement;
+  }
+  if (!fs.existsSync(file)) return "";
+  if (!safeStorage.isEncryptionAvailable()) throw new Error("Windows secure storage is not available");
+  return safeStorage.decryptString(fs.readFileSync(file));
+}
+
 function loadConfig() {
   const paths = storagePaths();
+  let saved = {};
   try {
-    config = { ...DEFAULT_CONFIG, ...JSON.parse(fs.readFileSync(paths.config, "utf8")), apiKey: "" };
-  } catch {
-    config = { ...DEFAULT_CONFIG };
-  }
-  try {
-    const encrypted = fs.readFileSync(paths.key);
-    apiKey = safeStorage.isEncryptionAvailable() ? safeStorage.decryptString(encrypted) : "";
-  } catch {
-    apiKey = "";
-  }
-  try {
-    const encrypted = fs.readFileSync(paths.imageKey);
-    imageApiKey = safeStorage.isEncryptionAvailable() ? safeStorage.decryptString(encrypted) : "";
-  } catch {
-    imageApiKey = "";
-  }
+    saved = JSON.parse(fs.readFileSync(paths.config, "utf8")) || {};
+  } catch {}
+  const {providerProfiles: profiles, ...active} = saved;
+  config = { ...DEFAULT_CONFIG, ...active, apiKey: "", imageApiKey: "" };
+  providerProfiles = Array.isArray(profiles) ? profiles.filter(p => p?.provider && p.baseUrl).map(profileMetadata) : [];
+  const loadKey = (image, legacy) => {
+    if (!active.provider || !normalizedBaseUrl(active.baseUrl)) return "";
+    try {
+      const file = keyFile(config, image);
+      if (profiles === undefined && fs.existsSync(legacy) && !fs.existsSync(file)) {
+        fs.mkdirSync(path.dirname(file), {recursive:true});
+        fs.copyFileSync(legacy, file, fs.constants.COPYFILE_EXCL);
+      }
+      return profileKey(config, image);
+    } catch {
+      log("WARN", "Could not load saved " + (image ? "image" : "chat") + " key for this endpoint");
+      return "";
+    }
+  };
+  apiKey = loadKey(false, paths.key);
+  imageApiKey = loadKey(true, paths.imageKey);
   config.apiKeyConfigured = Boolean(apiKey);
   config.imageApiKeyConfigured = Boolean(imageApiKey);
+  providerProfiles = rememberProfile(config);
   log("INFO", "Accio Switch initialized");
 }
 
 function saveConfig(next) {
-  config = { ...config, ...next };
-  if (next.apiKey?.trim()) {
-    if (!safeStorage.isEncryptionAvailable()) throw new Error("Windows secure storage is not available");
-    apiKey = next.apiKey.trim();
-    fs.mkdirSync(path.dirname(storagePaths().key), { recursive: true });
-    fs.writeFileSync(storagePaths().key, safeStorage.encryptString(apiKey));
+  if (next.summaryMaxTokens !== undefined && summaryBudget(next.summaryMaxTokens) !== Number(next.summaryMaxTokens)) {
+    throw new Error("摘要上限需要填写 512 到 8192 之间的整数");
   }
-  if (next.imageApiKey?.trim()) {
-    if (!safeStorage.isEncryptionAvailable()) throw new Error("Windows secure storage is not available");
-    imageApiKey = next.imageApiKey.trim();
-    fs.mkdirSync(path.dirname(storagePaths().imageKey), { recursive: true });
-    fs.writeFileSync(storagePaths().imageKey, safeStorage.encryptString(imageApiKey));
+  for (const [id, value] of Object.entries(next.contextOverrides || {})) {
+    const cached = (next.cachedModels || config.cachedModels).find(m => m.id === id);
+    const capacity = providerContextWindow(cached || {id}, next.baseUrl ?? config.baseUrl);
+    if (!Number.isInteger(Number(value)) || Number(value) < 32768 || Number(value) > (capacity ?? 2147483647)) {
+      throw new Error("请检查 " + id + " 的上下文上限，至少 32768，且不能超过服务商公布的容量");
+    }
   }
-  config.apiKey = "";
-  config.imageApiKey = "";
-  config.apiKeyConfigured = Boolean(apiKey);
-  config.imageApiKeyConfigured = Boolean(imageApiKey);
-  fs.mkdirSync(path.dirname(storagePaths().config), { recursive: true });
-  fs.writeFileSync(storagePaths().config, JSON.stringify(config, null, 2));
+  const updated = { ...config, ...next, apiKey: "", imageApiKey: "" };
+  delete updated.providerProfiles;
+  const chatKey = profileKey(updated, false, next.apiKey?.trim());
+  const imageKey = profileKey(updated, true, next.imageApiKey?.trim());
+  updated.apiKeyConfigured = Boolean(chatKey);
+  updated.imageApiKeyConfigured = Boolean(imageKey);
+  const profiles = rememberProfile(updated);
+  writeAtomic(storagePaths().config, JSON.stringify({...updated, providerProfiles: profiles}, null, 2));
+  config = updated;
+  apiKey = chatKey;
+  imageApiKey = imageKey;
+  providerProfiles = profiles;
   log("INFO", "Configuration saved");
 }
 
-async function isAccioRunning() {
+async function accioPids() {
   const imageName = path.basename(config.accioPath || "Accio.exe");
   try {
     const { stdout } = await execFileAsync("tasklist.exe", ["/FI", `IMAGENAME eq ${imageName}`, "/FO", "CSV", "/NH"], {
       windowsHide: true,
     });
-    return stdout.toLowerCase().includes(`"${imageName.toLowerCase()}"`);
+    return stdout.split(/\r?\n/).flatMap(line => {
+      const fields = /^"([^"]+)","(\d+)"/.exec(line);
+      return fields?.[1].toLowerCase() === imageName.toLowerCase() ? [Number(fields[2])] : [];
+    });
   } catch {
-    return false;
+    return [];
   }
+}
+
+async function isAccioRunning() {
+  return (await accioPids()).length > 0;
+}
+
+// Electron helpers may change between polls. Resolve the oldest live process only
+// when the main PID changes, and use its start time to exclude previous sessions.
+let knownAccio = null;
+async function getAccioProcess() {
+  const pids = await accioPids();
+  if (knownAccio && pids.includes(knownAccio.pid)) return knownAccio;
+  knownAccio = null;
+  if (!pids.length) return null;
+  try {
+    const { stdout } = await execFileAsync("powershell.exe", [
+      "-NoProfile", "-NonInteractive", "-Command",
+      `Get-Process -Id ${pids.join(",")} -ErrorAction SilentlyContinue | Sort-Object StartTime | Select-Object -First 1 | ForEach-Object { Write-Output $_.Id; Write-Output ([DateTimeOffset]$_.StartTime).ToUnixTimeMilliseconds() }`,
+    ], { windowsHide: true, timeout: 5000 });
+    const [pid, startedAt] = stdout.trim().split(/\s+/).map(Number);
+    if (pids.includes(pid) && startedAt > 0) knownAccio = { pid, startedAt };
+  } catch { /* Unknown process age must not verify against a previous launch. */ }
+  return knownAccio || { pid: pids[0], startedAt: null };
 }
 
 async function stopAccioProcess() {
@@ -243,6 +330,49 @@ function readFileTail(filePath, maxBytes = 2 * 1024 * 1024) {
   return buffer.toString("utf8");
 }
 
+// On first observation read back to the most recent gateway entry. On subsequent
+// polls only inspect newly appended records, keeping verification scoped to one run.
+let gatewayCursor = null;
+function readGatewayStatus(file, session, since, expected) {
+  const fd = fs.openSync(file, "r");
+  try {
+    const stat = fs.fstatSync(fd);
+    const key = [file, session, since, expected].join("|");
+    const previous = gatewayCursor?.key === key ? gatewayCursor : null;
+    const sameFile = previous?.ino === stat.ino && previous.size <= stat.size;
+    const floor = sameFile ? previous.offset : 0;
+    let end = stat.size;
+    let offset;
+    let partial = Buffer.alloc(0);
+    let status = previous?.status ?? null;
+    while (end > floor) {
+      const start = Math.max(floor, end - 512 * 1024);
+      const bytes = Buffer.alloc(end - start);
+      if (fs.readSync(fd, bytes, 0, bytes.length, start) !== bytes.length) return status;
+      // Never advance past an incomplete last line, even when it spans blocks.
+      const newline = bytes.lastIndexOf(10);
+      if (offset === undefined && newline >= 0) offset = start + newline + 1;
+      const block = partial.length ? Buffer.concat([bytes, partial]) : bytes;
+      const first = block.indexOf(10);
+      const split = start === floor ? 0 : first < 0 ? block.length : first + 1;
+      const complete = block.subarray(split);
+      if (complete.includes("gatewayBaseUrl")) {
+        const next = findGatewayStatus(complete.toString("utf8"), since, expected);
+        if (next) {
+          status = next;
+          break;
+        }
+      }
+      partial = block.subarray(0, split);
+      end = start;
+    }
+    gatewayCursor = { key, ino: stat.ino, size: stat.size, offset: offset ?? floor, status };
+    return status;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 async function verifyAccioGateway(launchedAt) {
   const expectedGateway = `http://127.0.0.1:${config.bridgePort}`;
   const sdkLog = accioSdkLogPath();
@@ -252,7 +382,7 @@ async function verifyAccioGateway(launchedAt) {
     if (!(await isAccioRunning())) throw new Error("Accio Work exited before model routing could be verified");
     try {
       const text = readFileTail(sdkLog);
-      const status = findGatewayStatus(text, launchedAt - 1000, expectedGateway);
+      const status = readGatewayStatus(sdkLog, "launch", launchedAt - 1000, expectedGateway);
       if (status && !status.verified) {
         throw new Error(`Accio Work started with the official gateway instead of ${expectedGateway}`);
       }
@@ -262,7 +392,7 @@ async function verifyAccioGateway(launchedAt) {
         log("INFO", `Accio model routing verified through ${expectedGateway}`);
       }
       const accountStatus = findAlibabaAuthorizationStatus(text, launchedAt - 1000);
-      if (accountStatus?.connected) {
+      if (gatewayVerified && accountStatus?.connected) {
         alibabaAccountConnected = true;
         log("INFO", "Alibaba.com account connection verified through Accio official authorization");
         return;
@@ -320,19 +450,23 @@ async function launchOrRestartAccio() {
 }
 
 async function runtimeStatus() {
-  const accioRunning = await isAccioRunning();
+  const accio = await getAccioProcess();
+  const accioRunning = Boolean(accio);
+  const bridgeRunning = Boolean(bridgeServer?.listening && bridgeServer.address()?.port === Number(config.bridgePort));
   if (!accioRunning) {
+    gatewayCursor = null;
     accioRoutingVerified = false;
     alibabaAccountConnected = false;
   } else if (config.mode === "custom") {
     try {
       const sdkLog = readFileTail(accioSdkLogPath());
-      const status = findGatewayStatus(
-        sdkLog,
-        0,
+      const status = accio.startedAt && readGatewayStatus(
+        accioSdkLogPath(),
+        accio.pid,
+        accio.startedAt,
         `http://127.0.0.1:${config.bridgePort}`,
       );
-      accioRoutingVerified = Boolean(status?.verified);
+      accioRoutingVerified = bridgeRunning && Boolean(status?.verified);
       alibabaAccountConnected = Boolean(findAlibabaAuthorizationStatus(sdkLog)?.connected);
     } catch {
       accioRoutingVerified = false;
@@ -343,7 +477,7 @@ async function runtimeStatus() {
     alibabaAccountConnected = false;
   }
   return {
-    bridgeRunning: Boolean(bridgeServer),
+    bridgeRunning,
     accioRunning,
     accioRoutingVerified,
     alibabaAccountConnected,
@@ -380,7 +514,7 @@ async function readBody(req) {
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > 64 * 1024 * 1024) throw new Error("Request body exceeds 64 MB");
+    if (size > MAX_BODY_BYTES) throw new Error("Request body exceeds 64 MB");
     chunks.push(chunk);
   }
   return Buffer.concat(chunks);
@@ -406,7 +540,7 @@ function modelList() {
       isDefault: model.id === config.model,
       freeUse: true,
       multimodal: true,
-      contextWindow: 128000,
+      contextWindow: contextForModel(model, config.contextOverrides, config.baseUrl),
       reasoningEfforts: ["low", "medium", "high"],
       defaultReasoningEffort: "medium",
     })),
@@ -414,15 +548,17 @@ function modelList() {
 }
 
 function normalizedBaseUrl(value = "") {
-  return String(value || "").replace(/\/$/, "");
+  return String(value || "").trim().replace(/\/+$/, "");
 }
 
-async function fetchProviderModels() {
+async function fetchProviderModels({upgrade = false} = {}) {
   if (!apiKey) throw new Error("Configure an API key first");
   if (!config.baseUrl) throw new Error("Configure a Base URL first");
   const started = Date.now();
   const response = await fetch(`${normalizedBaseUrl(config.baseUrl)}/models`, {
     headers: { authorization: `Bearer ${apiKey}` },
+    signal: AbortSignal.timeout(upgrade ? 3500 : 20000),
+    redirect: upgrade ? "error" : "follow",
   });
   const text = await response.text();
   let payload;
@@ -439,12 +575,25 @@ async function fetchProviderModels() {
   const models = rawModels
     .map((item) => ({
       id: item?.id || item?.model || item?.name,
+      contextWindow: providerContextWindow(item),
       displayName: item?.id || item?.model || item?.name,
       ownedBy: item?.owned_by || item?.ownedBy || item?.provider || "",
     }))
     .filter((model) => model.id && !seen.has(model.id) && seen.add(model.id))
     .sort((a, b) => a.id.localeCompare(b.id));
   if (!models.length) throw new Error("Model list endpoint returned no models");
+  if (upgrade) {
+    // Migrate only known local model entries. Don't switch the selected model or overwrite its key.
+    const capacities = new Map(models.map(m => [m.id, m.contextWindow]));
+    if (!capacities.get(config.model)) return;
+    config.cachedModels = config.cachedModels.map(item => {
+      const model = typeof item === "string" ? {id:item, displayName:item} : item;
+      return {...model, contextWindow: capacities.get(model.id) ?? model.contextWindow ?? null};
+    });
+    saveConfig({});
+    log("INFO", "Updated context windows from the local model catalog");
+    return;
+  }
   const selectedExists = models.some((model) => model.id === config.model);
   config.cachedModels = models;
   config.modelsLastFetchedAt = new Date().toISOString();
@@ -523,9 +672,9 @@ async function fetchImageProviderModels() {
   };
 }
 
-async function requestProvider(providerRequest, { timeoutMs = 0 } = {}) {
+async function requestProvider(providerRequest, { timeoutMs = 0, baseUrl = config.baseUrl, key = apiKey } = {}) {
   const requestBody = JSON.stringify(providerRequest);
-  const url = `${normalizedBaseUrl(config.baseUrl)}/chat/completions`;
+  const url = `${normalizedBaseUrl(baseUrl)}/chat/completions`;
   const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : 0;
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     const remainingMs = deadline ? deadline - Date.now() : 0;
@@ -539,7 +688,7 @@ async function requestProvider(providerRequest, { timeoutMs = 0 } = {}) {
     try {
       response = await fetch(url, {
         method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
+        headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
         body: requestBody,
         signal: controller?.signal,
       });
@@ -664,20 +813,38 @@ function summarizeAccioToolInputs(input = {}) {
   return `Accio input tool payloads: count=${records.length}, totalValueChars=${totalChars}, longest=${longest.kind}:${longest.name}:${longest.length}, shapes=${shapes}`;
 }
 
-function providerRequestForLevel(input, level) {
-  const request = accioToOpenAI(input, config.model, level.options);
+function isDeepSeek(model) {
+  return /^(?:deepseek\/)?deepseek-(?:v[\d.]+-)?(?:flash|pro)$/i.test(model);
+}
+
+function directDeepSeek(request, baseUrl) {
+  return isDeepSeek(request.model) && /^https:\/\/api\.deepseek\.com(?:\/v1)?\/?$/i.test(baseUrl.trim());
+}
+
+function providerRequestForLevel(input, level, route = config) {
+  const request = accioToOpenAI(input, route.model, { ...level.options, maxOutputTokens: undefined, cachedModels: route.cachedModels });
+  const summary = isCompaction(input, request.messages);
+  // Reasoning and visible output share the same budget. Compress history independently.
+  if (level.options.maxOutputTokens && !isDeepSeek(request.model)) {
+    request.max_tokens = Math.min(request.max_tokens, level.options.maxOutputTokens);
+  }
+  if (summary) {
+    applySummaryBudget(request, route.summaryMaxTokens);
+    if (directDeepSeek(request, route.baseUrl)) request.thinking = { type: "disabled" };
+  }
   return {
     level,
+    summary,
     request,
     chars: JSON.stringify(request).length,
   };
 }
 
-function buildSizedProviderRequest(input, startIndex = 0) {
+function buildSizedProviderRequest(input, startIndex = 0, route = config) {
   let previous = null;
   for (let index = startIndex; index < PROVIDER_REQUEST_LIMITS.length; index += 1) {
     const level = PROVIDER_REQUEST_LIMITS[index];
-    const candidate = providerRequestForLevel(input, level);
+    const candidate = providerRequestForLevel(input, level, route);
     if (previous) {
       log("WARN", `LLM request compacted from ${previous.chars} to ${candidate.chars} chars (${candidate.level.label})`);
     }
@@ -686,7 +853,7 @@ function buildSizedProviderRequest(input, startIndex = 0) {
     }
     previous = candidate;
   }
-  return { ...providerRequestForLevel(input, PROVIDER_REQUEST_LIMITS.at(-1)), index: PROVIDER_REQUEST_LIMITS.length - 1 };
+  return { ...providerRequestForLevel(input, PROVIDER_REQUEST_LIMITS.at(-1), route), index: PROVIDER_REQUEST_LIMITS.length - 1 };
 }
 
 function isLikelyProviderTimeout(error) {
@@ -699,34 +866,52 @@ async function callCustomLLM(input) {
   const started = Date.now();
   const accioToolSummary = summarizeAccioToolInputs(input);
   if (accioToolSummary) log("INFO", accioToolSummary);
-  let sizedRequest = buildSizedProviderRequest(input);
+  const route = config;
+  const destination = { baseUrl: route.baseUrl, key: apiKey };
+  let sizedRequest = buildSizedProviderRequest(input, 0, route);
   let providerRequest = sizedRequest.request;
+  if (!providerRequest.messages.length) throw new Error("No chat messages or supported classification input");
   let requestChars = sizedRequest.chars;
   const selectedModel = providerRequest.model;
   if (selectedModel !== config.model) {
     log("INFO", `Accio selected ${selectedModel}; Switch default is ${config.model}`);
   }
-  log("INFO", `LLM request: model=${selectedModel}, messages=${providerRequest.messages.length}, tools=${providerRequest.tools?.length || 0}, requestChars=${requestChars}${summarizeToolResults(providerRequest.messages)}`);
+  log("INFO", `LLM request: model=${selectedModel}, messages=${providerRequest.messages.length}, tools=${providerRequest.tools?.length || 0}, requestChars=${requestChars}, max_tokens=${providerRequest.max_tokens}${summarizeToolResults(providerRequest.messages)}`);
   let payload;
   try {
-    payload = await requestProvider(providerRequest);
+    payload = await requestProvider(providerRequest, destination);
   } catch (error) {
     if (!isLikelyProviderTimeout(error) || sizedRequest.index >= PROVIDER_REQUEST_LIMITS.length - 1) throw error;
-    const fallbackRequest = buildSizedProviderRequest(input, sizedRequest.index + 1);
+    const fallbackRequest = buildSizedProviderRequest(input, sizedRequest.index + 1, route);
     providerRequest = fallbackRequest.request;
     requestChars = fallbackRequest.chars;
     sizedRequest = fallbackRequest;
     log("WARN", `Provider timed out; retrying with ${sizedRequest.level.label} request (${requestChars} chars, max_tokens=${providerRequest.max_tokens})`);
-    payload = await requestProvider(providerRequest);
+    payload = await requestProvider(providerRequest, destination);
   }
-  let converted = openAIToAccio(payload, selectedModel);
+  let converted;
+  try {
+    converted = openAIToAccio(payload, selectedModel);
+  } catch (error) {
+    if (error.code !== "EMPTY_COMPLETION" || !isDeepSeek(selectedModel) || providerRequest.thinking) throw error;
+    const retry = { ...providerRequest };
+    if (directDeepSeek(retry, destination.baseUrl)) retry.thinking = { type: "disabled" };
+    else retry.messages = [{role:"system", content:"Give a concise final response within the available output budget."}, ...retry.messages];
+    log("WARN", `Empty completion, retrying once (max_tokens=${retry.max_tokens}, thinking=${retry.thinking?.type || "gateway default"})`);
+    converted = openAIToAccio(await requestProvider(retry, destination), selectedModel);
+  }
+  if (sizedRequest.summary) {
+    const cut = finishSummary(converted, providerRequest.max_tokens);
+    log("INFO", `Compaction summary: limit=${providerRequest.max_tokens}, tokens=${converted.usageMetadata.candidatesTokenCount}, chars=${converted.content.parts[0].text.length}, shortened=${cut}`);
+    return converted;
+  }
   const invalidCalls = findInvalidToolCalls(converted, providerRequest.tools);
   if (invalidCalls.length) {
     const invalid = invalidCalls[0];
     const repairRequest = buildToolRepairRequest(providerRequest, invalid);
     if (!repairRequest) throw new Error(`Cannot repair unknown tool call: ${invalid.name}`);
     log("WARN", `Repairing ${invalid.name} tool call; missing arguments: ${invalid.missing.join(", ")}`);
-    payload = await requestProvider(repairRequest);
+    payload = await requestProvider(repairRequest, destination);
     converted = openAIToAccio(payload, selectedModel);
     const repairedCalls = converted.content.parts.filter((part) => part.functionCall?.name === invalid.name);
     const remainingInvalid = findInvalidToolCalls(converted, repairRequest.tools);
@@ -744,7 +929,7 @@ async function callCustomLLM(input) {
     const keys = Object.keys(args);
     return `${part.functionCall.name}(${keys.join(",") || "no args"})`;
   }).join(", ");
-  log("INFO", `${selectedModel} completed through ${config.provider} in ${Date.now() - started} ms (${textLength} text chars, ${toolCalls.length} tool calls${toolSummary ? `: ${toolSummary}` : ""})`);
+  log("INFO", `${selectedModel} completed through ${route.provider} in ${Date.now() - started} ms (${textLength} text chars, ${toolCalls.length} tool calls, finish=${converted.finishReason}${toolSummary ? `: ${toolSummary}` : ""})`);
   return converted;
 }
 
@@ -1047,13 +1232,17 @@ async function handleBridge(req, res) {
   if (req.url === "/health") return jsonResponse(res, 200, { ok: true, model: config.model, provider: config.provider });
   if (req.url.split("?")[0] === "/api/llm/config/v2") return jsonResponse(res, 200, modelList());
   const body = await readBody(req);
-  if (config.mode === "custom" && isModelRoutingRequest(req.url, req.method, body)) {
-    log("INFO", `Forced Accio automatic model routing to ${config.model}`);
-    return jsonResponse(res, 200, forcedModelRoutingResponse(config.model));
+  const encoding = req.headers["content-encoding"];
+  if (config.mode === "custom" && req.method === "POST" && req.url.split("?")[0] === "/api/tool/rlab/call") {
+    const decoded = await decodeAccioBody(body, encoding);
+    if (isModelRoutingRequest(req.url, req.method, decoded)) {
+      log("INFO", `Forced Accio automatic model routing to ${config.model}`);
+      return jsonResponse(res, 200, forcedModelRoutingResponse(config.model));
+    }
   }
   if (config.mode === "custom" && req.url.split("?")[0] === "/api/adk/embedding/embed" && req.method === "POST") {
     try {
-      return jsonResponse(res, 200, await callCustomEmbedding(JSON.parse(body.toString("utf8"))));
+      return jsonResponse(res, 200, await callCustomEmbedding(await readAccioJson(body, encoding)));
     } catch (error) {
       log("ERROR", `Custom embedding failed: ${error.message}`);
       return jsonResponse(res, 502, { error: { message: error.message, type: "embedding_error" } });
@@ -1062,7 +1251,7 @@ async function handleBridge(req, res) {
   if (req.url.startsWith("/api/adk/llm") && req.method === "POST") {
     const stopKeepAlive = keepSseResponseOpen(res);
     try {
-      const input = JSON.parse(body.toString("utf8"));
+      const input = await readAccioJson(body, encoding);
       if (isImageOutputRequest(input)) {
         const frame = await callCustomImage(input);
         stopKeepAlive();
@@ -1138,6 +1327,7 @@ function registerIpc() {
   ipcMain.handle("accio-switch:get_snapshot", async () => {
     const status = await runtimeStatus();
     return {
+      profiles: providerProfiles,
       config: {
         ...config,
         apiKey: "",
@@ -1153,7 +1343,7 @@ function registerIpc() {
   ipcMain.handle("accio-switch:get_runtime_status", runtimeStatus);
   ipcMain.handle("accio-switch:save_config", (_event, { config: next }) => {
     saveConfig(next);
-    return { ok: true };
+    return { ok: true, profiles: providerProfiles, apiKeyConfigured: !!apiKey, imageApiKeyConfigured: !!imageApiKey };
   });
   ipcMain.handle("accio-switch:start_bridge", async () => {
     const bridgePort = await startBridge();
@@ -1172,8 +1362,10 @@ function registerIpc() {
         messages: [{ role: "user", content: "Reply with OK." }],
         stream: false,
         temperature: 0,
-        max_tokens: 8,
+        max_tokens: 64,
+        ...(directDeepSeek(config, config.baseUrl) ? {thinking:{type:"disabled"}} : {}),
       }, { timeoutMs: ENDPOINT_TEST_TIMEOUT_MS });
+      openAIToAccio(payload, config.model);
       const result = {
         ok: true,
         latencyMs: Date.now() - started,
@@ -1238,7 +1430,7 @@ function registerIpc() {
 
 function createWindow() {
   mainWindow = new BrowserWindow({
-    show: !process.env.ACCIO_SWITCH_CAPTURE,
+    show: !allowMultipleInstances,
     width: 1440,
     height: 1024,
     useContentSize: true,
@@ -1254,6 +1446,8 @@ function createWindow() {
     },
   });
   const window = mainWindow;
+  window.on("page-title-updated", event => event.preventDefault());
+  window.setTitle("Accio Switch · Work 0.42 适配版");
   window.on("minimize", (event) => {
     if (allowMultipleInstances) return;
     event.preventDefault();
@@ -1295,10 +1489,58 @@ function createWindow() {
             const byText = (text) => [...document.querySelectorAll('button')]
               .find((button) => button.textContent.trim().includes(text));
             result.initialTitle = document.querySelector('h1')?.textContent;
+            const limits = [...document.querySelectorAll('.limits-grid input')];
+            result.limits = limits.map(field => field.value || field.placeholder);
+            const change = (field, value) => {
+              Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, value);
+              field.dispatchEvent(new Event('input', {bubbles:true}));
+            };
+            if (limits.length === 2) {
+              change(limits[0], '256000');
+              change(limits[1], '1024');
+              await new Promise(resolve => setTimeout(resolve, 120));
+              byText('Save')?.click();
+              await new Promise(resolve => setTimeout(resolve, 250));
+              const saved = (await window.accioSwitch.invoke('get_snapshot')).config;
+              result.savedLimits = [saved.contextOverrides[saved.model],saved.summaryMaxTokens];
+            }
             result.baseUrl = snapshot.config?.baseUrl || "";
             result.model = snapshot.config?.model || "";
             result.apiKeyConfigured = Boolean(snapshot.config?.apiKeyConfigured);
             result.imageApiKeyConfigured = Boolean(snapshot.config?.imageApiKeyConfigured);
+            const pause = () => new Promise(resolve => setTimeout(resolve, 180));
+            const url = () => document.querySelector('input[list="saved-endpoints"]');
+            const key = () => document.querySelector('input[data-chat-key]');
+            const select = async label => { byText(label).click(); await pause(); };
+            const save = async () => { await select('Save'); await pause(); };
+            change(key(), 'smoke-' + 'first');
+            await pause();
+            await save();
+            await select('Other OpenAPI');
+            result.freshProfile = !key().value && !url().value && key().disabled;
+            change(url(), 'https://second.invalid/v1');
+            await pause();
+            change(key(), 'smoke-' + 'second');
+            await pause();
+            await select('OpenAI Compatible');
+            result.restoredFirst = !key().value && key().placeholder.includes('已加密') && url().value === result.baseUrl;
+            await select('Other OpenAPI');
+            result.draft = key().value === 'smoke-' + 'second' && key().type === 'password';
+            await save();
+            await select('OpenAI Compatible');
+            await select('Other OpenAPI');
+            result.restoredSecond = !key().value && key().placeholder.includes('已加密') && url().value === 'https://second.invalid/v1';
+            change(url(), 'https://third.invalid/v1');
+            await pause();
+            result.addressIsolation = !key().value && !key().placeholder.includes('已加密');
+            change(url(), 'https://second.invalid/v1/');
+            await pause();
+            result.addressRestore = !key().value && key().placeholder.includes('已加密');
+            await select('OpenAI Compatible');
+            await save();
+            const state = await window.accioSwitch.invoke('get_snapshot');
+            result.profiles = state.profiles.filter(p => p.apiKeyConfigured).length;
+            result.noPlaintext = !JSON.stringify(state).includes('smoke-');
             byText('Settings')?.click();
             await new Promise((resolve) => setTimeout(resolve, 80));
             result.settingsVisible = document.body.textContent.includes('Local service and Accio installation paths.');
@@ -1312,6 +1554,8 @@ function createWindow() {
             result.bridgePort = bridge.bridgePort;
             const health = await fetch('http://127.0.0.1:' + bridge.bridgePort + '/health').then((response) => response.json());
             result.bridgeHealth = health;
+            const models = await fetch('http://127.0.0.1:' + bridge.bridgePort + '/api/llm/config/v2').then(r => r.json());
+            result.advertised = models[0].modelList[0].contextWindow;
             await window.accioSwitch.invoke('stop_bridge');
             result.bridgeStopped = true;
             return result;
@@ -1329,7 +1573,7 @@ function createWindow() {
 function createTray() {
   if (tray || allowMultipleInstances) return;
   tray = new Tray(path.join(__dirname, "tray-icon.png"));
-  tray.setToolTip("Accio Switch");
+  tray.setToolTip("Accio Switch · Work 0.42");
   const buildMenu = async () => {
     const accioRunning = await isAccioRunning();
     return Menu.buildFromTemplate([
@@ -1375,13 +1619,27 @@ if (!allowMultipleInstances) {
   });
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   if (!singleInstanceLock) return;
   if (process.platform === "win32") app.setAppUserModelId("com.accioswitch.desktop");
   loadConfig();
+  if (process.env.ACCIO_SWITCH_SMOKE) {
+    config.bridgePort = 18787;
+    config.model = "demo/default";
+    config.cachedModels = [{ id: config.model, contextWindow: 1000000 }];
+  }
+  if (!allowMultipleInstances && config.mode === "custom" && config.autoStartBridge && apiKey
+      && /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(config.baseUrl)
+      && config.cachedModels?.length && config.cachedModels.every(m => !Object.hasOwn(m, "contextWindow"))) {
+    await fetchProviderModels({upgrade:true}).catch(() =>
+      log("WARN", "Local model capacity unavailable. Use Fetch models to refresh."));
+  }
   registerIpc();
   createWindow();
   createTray();
+  if (!allowMultipleInstances && config.mode === "custom" && config.autoStartBridge && apiKey) {
+    startBridge().catch(error => log("ERROR", error.message));
+  }
 });
 
 app.on("window-all-closed", async () => {

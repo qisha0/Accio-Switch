@@ -1,6 +1,6 @@
 {
   "name": "accio-switch",
-  "version": "0.4.6",
+  "version": "0.4.6-work.42.5",
   "description": "Local routing companion for Accio Work and OpenAI-compatible model endpoints.",
   "author": "Accio Switch",
   "private": true,
@@ -15,7 +15,7 @@
     "electron": "electron electron/main.cjs",
     "electron:dev": "concurrently -k \"vite --host 127.0.0.1\" \"wait-on http://127.0.0.1:5173 && electron electron/main.cjs\"",
     "electron:build": "npm run build && node scripts/build-electron.mjs",
-    "test": "node --test electron/protocol.test.cjs"
+    "test": "node --test electron/protocol.test.cjs electron/bridge.test.cjs"
   },
   "dependencies": {
     "@phosphor-icons/react": "^2.1.10",

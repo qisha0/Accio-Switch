@@ -1,3 +1,23 @@
+const { promisify } = require("node:util");
+const gunzip = promisify(require("node:zlib").gunzip);
+const MAX_BODY_BYTES = 64 * 1024 * 1024;
+
+// Decode only the local copy. Official business calls must keep their original bytes and headers.
+async function decodeAccioBody(body, encoding) {
+  const type = String(encoding || "").trim().toLowerCase();
+  if (type === "gzip" || type === "x-gzip" || (!type && body[0] === 31 && body[1] === 139)) {
+    return gunzip(body, { maxOutputLength: MAX_BODY_BYTES });
+  }
+  if (type && type !== "identity") throw new Error("Unsupported Accio content encoding");
+  return body;
+}
+
+async function readAccioJson(body, encoding) {
+  const parsed = parseJsonBody(await decodeAccioBody(body, encoding));
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Invalid Accio JSON object");
+  return parsed;
+}
+
 function parseJsonBody(body) {
   try {
     return JSON.parse(Buffer.isBuffer(body) ? body.toString("utf8") : String(body || ""));
@@ -34,13 +54,23 @@ function findGatewayStatus(logText, sinceMs, expectedGateway) {
     } catch {
       continue;
     }
-    if (Number(entry.timestamp) < sinceMs) continue;
+    const timestamp = Number(entry.timestamp ?? entry.startTime);
+    if (!Number.isFinite(timestamp) || timestamp < sinceMs) continue;
+    // The 2 MB log tail can drop startup records within a single long conversation.
+    if (entry.name === "adk.llm.call" && entry.status === "ok" && entry.input?.gatewayBaseUrl) {
+      latest = {
+        verified: entry.input.gatewayBaseUrl === expectedGateway + "/api/adk/llm",
+        message: "adk.llm.call",
+        timestamp,
+      };
+      continue;
+    }
     const message = String(entry.message || "");
     if (!message.includes("[Gateway] Config: gatewayBaseUrl=")) continue;
     latest = {
-      verified: message.includes(`gatewayBaseUrl=${expectedGateway}`),
+      verified: message.match(/gatewayBaseUrl=([^,\s]+)/)?.[1] === expectedGateway,
       message,
-      timestamp: Number(entry.timestamp),
+      timestamp,
     };
   }
   return latest;
@@ -76,6 +106,9 @@ function findAlibabaAuthorizationStatus(logText, sinceMs = 0) {
 }
 
 module.exports = {
+  MAX_BODY_BYTES,
+  decodeAccioBody,
+  readAccioJson,
   findAlibabaAuthorizationStatus,
   findGatewayStatus,
   forcedModelRoutingResponse,

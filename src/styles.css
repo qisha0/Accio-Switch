@@ -77,6 +77,12 @@ button:disabled { opacity: .52; cursor: not-allowed; }
 .tone-blue { background: #151515; }.tone-green { background: #188159; }.tone-gray { background: #6c747d; }.tone-multi { background: #d44935; }
 .provider-name { color: var(--ink); font-size: 14px; }
 .form-grid { display: grid; gap: 11px; max-width: 560px; }
+.limits-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+.limits-grid .input-wrap input { width: 100%; font-variant-numeric: tabular-nums; }
+.limits-grid input::placeholder { opacity: 1; color: #394956; }
+.limits-grid .input-wrap:has(input:invalid) { border-color: var(--red); }
+.limits-grid > label > small, .limits-help { line-height: 1.55; }
+.limits-help { max-width: 560px; margin: 10px 0 0; color: #546372; font-size: 12px; }
 .form-grid label > span, .settings-page label > span { display: block; margin-bottom: 5px; font-size: 14px; font-weight: 600; }
 .form-grid label > small { display: block; color: #7a818b; margin-top: 4px; font-size: 11px; }
 .form-grid label > small.field-warning { color: var(--red); font-weight: 600; }

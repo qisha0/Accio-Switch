@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import profileFields from "../electron/profile-fields.json";
 import appIcon from "./assets/accio-switch-icon.png";
+import directWindows from "../electron/direct-windows.json";
 import {
   ArrowSquareOut,
   CheckCircle,
@@ -29,7 +31,10 @@ const DEFAULT_CONFIG = {
   provider: "OpenAI Compatible",
   baseUrl: "https://api.openai.com/v1",
   model: "gpt-4.1-mini",
+  embeddingModel: "text-embedding-3-small",
   cachedModels: [],
+  contextOverrides: {},
+  summaryMaxTokens: 2000,
   modelsLastFetchedAt: "",
   apiKey: "",
   apiKeyConfigured: false,
@@ -137,6 +142,8 @@ const redactForSignature = (value = {}) => ({
   provider: value.provider,
   baseUrl: value.baseUrl,
   model: value.model,
+  contextOverrides: value.contextOverrides,
+  summaryMaxTokens: Number(value.summaryMaxTokens),
   apiKeyConfigured: Boolean(value.apiKey || value.apiKeyConfigured),
   imageEnabled: Boolean(value.imageEnabled),
   imageProtocol: value.imageProtocol,
@@ -160,8 +167,16 @@ const savedConfigShape = (value = {}) => ({
   imageApiKeyConfigured: value.imageApiKeyConfigured || Boolean(value.imageApiKey),
 });
 
+const address = value => String(value || "").trim().replace(/\/+$/, "");
+const profileOf = value => Object.fromEntries(profileFields.map(key => [key, value[key] ?? DEFAULT_CONFIG[key]]));
+const blankProfile = provider => ({
+  ...profileOf(DEFAULT_CONFIG), provider, baseUrl: "", model: "", apiKey: "", imageApiKey: "",
+});
+
 export function App() {
   const [config, setConfig] = useState(DEFAULT_CONFIG);
+  const [profiles, setProfiles] = useState([]);
+  const drafts = useRef(new Map());
   const [bridgeRunning, setBridgeRunning] = useState(false);
   const [accioRunning, setAccioRunning] = useState(false);
   const [accioRoutingVerified, setAccioRoutingVerified] = useState(false);
@@ -187,6 +202,7 @@ export function App() {
       .then((snapshot) => {
         const loadedConfig = { ...DEFAULT_CONFIG, ...snapshot.config, apiKey: "", imageApiKey: "" };
         setConfig(loadedConfig);
+        setProfiles(snapshot.profiles || [profileOf(loadedConfig)]);
         const loadedSignature = configSignature(loadedConfig);
         setSavedSignature(loadedSignature);
         if (loadedConfig.baseUrl && loadedConfig.model && loadedConfig.apiKeyConfigured) setVerifiedSignature(loadedSignature);
@@ -226,7 +242,44 @@ export function App() {
     return () => clearInterval(timer);
   }, []);
 
+  const resetChecks = () => {
+    setShowKey(false);
+    setShowImageKey(false);
+    setVerifiedSignature("");
+    setImageVerifiedSignature("");
+    setTestResult(null);
+    setImageTestResult(null);
+    setModelFetchResult(null);
+    setImageModelFetchResult(null);
+    setNotice("");
+  };
+
+  const chooseProvider = provider => {
+    if (provider === config.provider || busy) return;
+    drafts.current.set(config.provider, {
+      ...profileOf(config), apiKey: config.apiKey, imageApiKey: config.imageApiKey,
+    });
+    const selected = drafts.current.get(provider) || profiles.find(p => p.provider === provider);
+    drafts.current.delete(provider);
+    setConfig({ ...config, ...blankProfile(provider), ...selected });
+    resetChecks();
+  };
+
+  const endpoints = profiles.filter(p => p.provider === config.provider);
   const update = (patch) => {
+    if (Object.hasOwn(patch, "baseUrl") && address(patch.baseUrl) !== address(config.baseUrl)) {
+      const saved = endpoints.find(p => address(p.baseUrl) === address(patch.baseUrl));
+      patch = { ...blankProfile(config.provider), ...saved, baseUrl: patch.baseUrl };
+      resetChecks();
+    } else if (Object.hasOwn(patch, "imageBaseUrl") &&
+        address(patch.imageBaseUrl || config.baseUrl) !== address(config.imageBaseUrl || config.baseUrl)) {
+      const saved = endpoints.find(p => address(p.baseUrl) === address(config.baseUrl));
+      const matches = saved && address(saved.imageBaseUrl || saved.baseUrl) === address(patch.imageBaseUrl || config.baseUrl);
+      patch = { ...patch, imageApiKey: "", imageReuseChatKey: false,
+        imageApiKeyConfigured: Boolean(matches && saved.imageApiKeyConfigured), cachedImageModels: [], imageModelsLastFetchedAt: "" };
+      setShowImageKey(false);
+      setImageTestResult(null);
+    }
     setConfig((current) => ({ ...current, ...patch }));
     setTestResult(null);
     if (Object.hasOwn(patch, "baseUrl") || Object.hasOwn(patch, "apiKey")) {
@@ -253,17 +306,30 @@ export function App() {
   const markSaved = (nextConfig = config) => {
     const cleanConfig = savedConfigShape(nextConfig);
     setSavedSignature(configSignature(cleanConfig));
+    if (address(cleanConfig.baseUrl)) setProfiles(list => [profileOf(cleanConfig), ...list.filter(p =>
+      p.provider !== cleanConfig.provider || address(p.baseUrl) !== address(cleanConfig.baseUrl))]);
     return cleanConfig;
+  };
+
+  const persist = async () => {
+    const saved = await invoke("save_config", { config });
+    if (saved?.profiles) setProfiles(saved.profiles);
+    const clean = savedConfigShape(config);
+    clean.apiKeyConfigured = saved?.apiKeyConfigured ?? clean.apiKeyConfigured;
+    clean.imageApiKeyConfigured = saved?.imageApiKeyConfigured ?? clean.imageApiKeyConfigured;
+    setConfig(markSaved(clean));
+    setShowKey(false);
+    setShowImageKey(false);
   };
 
   const save = async () => {
     setBusy("save");
     setNotice("");
     try {
-      await invoke("save_config", { config });
+      await persist();
       addLog("Configuration saved");
       setNotice("Configuration saved");
-      setConfig(markSaved(config));
+
     } catch (error) {
       setNotice(String(error));
     } finally {
@@ -275,8 +341,7 @@ export function App() {
     setBusy("image-test");
     setNotice("");
     try {
-      await invoke("save_config", { config });
-      markSaved(config);
+      await persist();
       const result = await invoke("test_image_endpoint");
       setImageTestResult(result);
       if (result.ok) setImageVerifiedSignature(configSignature(config));
@@ -294,8 +359,7 @@ export function App() {
     setBusy("test");
     setNotice("");
     try {
-      await invoke("save_config", { config });
-      markSaved(config);
+      await persist();
       const result = await invoke("test_endpoint");
       setTestResult(result);
       if (result.ok) setVerifiedSignature(configSignature(config));
@@ -313,7 +377,7 @@ export function App() {
     setBusy("models");
     setNotice("");
     try {
-      await invoke("save_config", { config });
+      await persist();
       const result = await invoke("fetch_models");
       setModelFetchResult(result);
       const nextConfig = markSaved({
@@ -339,7 +403,7 @@ export function App() {
     setBusy("image-models");
     setNotice("");
     try {
-      await invoke("save_config", { config });
+      await persist();
       const result = await invoke("fetch_image_models");
       setImageModelFetchResult(result);
       const nextConfig = markSaved({
@@ -365,8 +429,7 @@ export function App() {
     setBusy("update-check");
     setNotice("");
     try {
-      await invoke("save_config", { config });
-      markSaved(config);
+      await persist();
       const result = await invoke("check_update", { feedUrl: config.updateFeedUrl });
       setUpdateResult(result);
       addLog(result.hasUpdate ? `Update available: ${result.version}` : "No update available");
@@ -383,8 +446,7 @@ export function App() {
     setBusy("update-download");
     setNotice("");
     try {
-      await invoke("save_config", { config });
-      markSaved(config);
+      await persist();
       const result = await invoke("download_update", { feedUrl: config.updateFeedUrl });
       setUpdateResult(result);
       addLog(result.downloaded ? `Downloaded update ${result.version}` : "No update to download");
@@ -413,8 +475,7 @@ export function App() {
     setBusy("bridge");
     setNotice("");
     try {
-      await invoke("save_config", { config });
-      markSaved(config);
+      await persist();
       const result = await invoke(bridgeRunning ? "stop_bridge" : "start_bridge");
       setBridgeRunning(result.running);
       const activePort = Number(result.bridgePort || config.bridgePort);
@@ -435,8 +496,7 @@ export function App() {
     setBusy("launch");
     setNotice("");
     try {
-      await invoke("save_config", { config });
-      markSaved(config);
+      await persist();
       const result = await invoke(accioRunning ? "restart_accio" : "launch_accio");
       if (config.mode === "custom") setBridgeRunning(true);
       setAccioRunning(Boolean(result.accioRunning ?? true));
@@ -457,7 +517,17 @@ export function App() {
   };
 
   const currentSignature = configSignature(savedConfigShape(config));
-  const isConfigSaved = currentSignature === savedSignature;
+  const endpoint = config.baseUrl.trim().replace(/(?:\/v1)?\/?$/, "");
+  const detected = config.cachedModels?.find(m => m.id === config.model)?.contextWindow
+    ?? directWindows[endpoint]?.[config.model];
+  const override = config.contextOverrides?.[config.model] ?? "";
+  const changeWindow = (value) => {
+    const limits = { ...config.contextOverrides };
+    if (value === "") delete limits[config.model];
+    else limits[config.model] = Number(value);
+    update({contextOverrides: limits});
+  };
+  const isConfigSaved = currentSignature === savedSignature && !config.apiKey && !config.imageApiKey;
   const endpointConfigured = Boolean(config.baseUrl && config.model && (config.apiKey || config.apiKeyConfigured));
   const endpointVerified = endpointConfigured && verifiedSignature === currentSignature;
   const imageRouteConfigured = !config.imageEnabled || (Boolean(config.imageModel) && !looksLikeApiKey(config.imageModel) && (config.imageReuseChatKey || config.imageApiKey || config.imageApiKeyConfigured));
@@ -575,13 +645,13 @@ export function App() {
                           type="button"
                           key={provider.id}
                           className={config.provider === provider.label ? "selected" : ""}
-                          onClick={() => update({ provider: provider.label })}
-                          disabled={config.mode === "official" || provider.id === "anthropic" || provider.id === "gemini"}
+                          onClick={() => chooseProvider(provider.label)}
+                          disabled={!!busy || config.mode === "official" || provider.id === "anthropic" || provider.id === "gemini"}
                         >
                           <RadioButton size={20} weight={config.provider === provider.label ? "fill" : "regular"} />
                           <span className={`provider-glyph tone-${provider.tone}`}>{provider.label.slice(0, 1)}</span>
                           <span className="provider-name">{provider.label}</span>
-                          <small>{provider.note}</small>
+                          <small>{profiles.some(p => p.provider === provider.label && p.apiKeyConfigured) ? "已保存密钥" : provider.note}</small>
                         </button>
                       ))}
                     </div>
@@ -596,7 +666,8 @@ export function App() {
                       <label>
                         <span>Base URL</span>
                         <div className="input-wrap mono">
-                          <input value={config.baseUrl} onChange={(event) => update({ baseUrl: event.target.value })} disabled={config.mode === "official"} />
+                          <input list="saved-endpoints" value={config.baseUrl} placeholder="https://api.example.com/v1" onChange={(event) => update({ baseUrl: event.target.value })} disabled={!!busy || config.mode === "official"} />
+                          <datalist id="saved-endpoints">{endpoints.map(p => <option key={p.baseUrl} value={p.baseUrl} />)}</datalist>
                         </div>
                         <small>OpenAI-compatible root URL, including <code>/v1</code>.</small>
                       </label>
@@ -607,27 +678,29 @@ export function App() {
                           <input
                             type={showKey ? "text" : "password"}
                             value={config.apiKey}
-                            placeholder={config.apiKeyConfigured ? "Stored in Windows secure storage" : "sk-..."}
+                            autoComplete="off"
+                            data-chat-key=""
+                            placeholder={config.apiKeyConfigured ? "已加密保存，留空沿用" : address(config.baseUrl) ? "请输入此地址的 API key" : "请先填写 Base URL"}
                             onChange={(event) => update({ apiKey: event.target.value })}
-                            disabled={config.mode === "official"}
+                            disabled={!!busy || !address(config.baseUrl) || config.mode === "official"}
                           />
-                          <button type="button" className="icon-button" onClick={() => setShowKey((value) => !value)}>
+                          <button type="button" className="icon-button" disabled={!config.apiKey} onClick={() => setShowKey((value) => !value)}>
                             {showKey ? <EyeSlash size={18} /> : <Eye size={18} />}
                           </button>
                         </div>
-                        <small>The key is encrypted with Windows secure storage, never written to the config file.</small>
+                        <small>按供应商和地址分别加密保存。切换后点击 Save 生效，输入新密钥可替换。</small>
                       </label>
                       <label>
                         <span>Default model</span>
                         <div className="input-wrap mono">
                           {config.cachedModels?.length ? (
-                            <select value={config.model} onChange={(event) => update({ model: event.target.value })} disabled={config.mode === "official"}>
+                            <select value={config.model} onChange={(event) => update({ model: event.target.value })} disabled={!!busy || config.mode === "official"}>
                               {config.cachedModels.map((model) => (
                                 <option key={model.id || model} value={model.id || model}>{model.displayName || model.id || model}</option>
                               ))}
                             </select>
                           ) : (
-                            <input value={config.model} onChange={(event) => update({ model: event.target.value })} disabled={config.mode === "official"} />
+                            <input value={config.model} onChange={(event) => update({ model: event.target.value })} disabled={!!busy || config.mode === "official"} />
                           )}
                         </div>
                         <small>{config.modelsLastFetchedAt ? `Fetched ${config.cachedModels?.length || 0} model(s). Accio selections are forwarded; this model is used for Auto and fallback.` : "Fetch models from upstream. Accio selections are forwarded; this model is used for Auto and fallback."}</small>
@@ -656,6 +729,37 @@ export function App() {
                 <section className="step-section">
                   <div className="step-number">3</div>
                   <div className="step-body">
+                    <h2>上下文与摘要</h2>
+                    <div className="form-grid limits-grid">
+                      <label>
+                        <span>当前模型上下文上限</span>
+                        <div className="input-wrap">
+                          <input type="number" min="32768" max={detected || 2147483647}
+                            disabled={!config.model || config.mode === "official"}
+                            value={override} onChange={event => changeWindow(event.target.value)}
+                            placeholder={`自动 · ${(detected || 128000).toLocaleString("en-US")}`} />
+                          <small>tokens</small>
+                        </div>
+                        <small>{detected ? `服务商公布 ${detected.toLocaleString("en-US")}，留空自动使用` : "未检测到容量，默认 128,000。可点 Fetch models 更新"}</small>
+                      </label>
+                      <label>
+                        <span>自动摘要输出上限</span>
+                        <div className="input-wrap">
+                          <input type="number" min="512" max="8192" value={config.summaryMaxTokens}
+                            disabled={!!busy || config.mode === "official"}
+                            onChange={event => update({summaryMaxTokens: event.target.value === "" ? "" : Number(event.target.value)})} />
+                          <small>tokens</small>
+                        </div>
+                        <small>512–8,192，适用于所有模型的历史压缩</small>
+                      </label>
+                    </div>
+                    <p className="limits-help">上下文按模型单独保存。修改后请在 Accio 刷新模型列表，摘要上限保存即生效。</p>
+                  </div>
+                </section>
+
+                <section className="step-section">
+                  <div className="step-number">4</div>
+                  <div className="step-body">
                     <h2>Configure image generation</h2>
                     <div className="behavior-list image-enable-row">
                       <div>
@@ -682,7 +786,7 @@ export function App() {
                               value={config.imageBaseUrl}
                               placeholder={config.baseUrl || "https://api.example.com/v1"}
                               onChange={(event) => update({ imageBaseUrl: event.target.value })}
-                              disabled={!config.imageEnabled}
+                              disabled={!!busy || !config.imageEnabled}
                             />
                           </div>
                           <small>Leave empty to reuse the chat Base URL.</small>
@@ -763,7 +867,7 @@ export function App() {
                 </section>
 
                 <section className="step-section">
-                  <div className="step-number">4</div>
+                  <div className="step-number">5</div>
                   <div className="step-body">
                     <h2>Routing behavior</h2>
                     <div className="behavior-list">

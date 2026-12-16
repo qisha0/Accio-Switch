@@ -1,0 +1,6 @@
+[
+  "provider", "baseUrl", "model", "embeddingModel", "cachedModels", "contextOverrides",
+  "modelsLastFetchedAt", "apiKeyConfigured", "imageEnabled", "imageProtocol",
+  "imageBaseUrl", "imageModel", "cachedImageModels", "imageModelsLastFetchedAt",
+  "imageApiKeyConfigured", "imageReuseChatKey"
+]

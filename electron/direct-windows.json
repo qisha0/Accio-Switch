@@ -1,0 +1,6 @@
+{
+  "https://api.deepseek.com": {
+    "deepseek-flash": 1000000,
+    "deepseek-v4-pro": 1000000
+  }
+}

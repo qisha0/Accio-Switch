@@ -2,6 +2,8 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const {
   accioToOpenAI,
+  providerContextWindow,
+  contextForModel,
   buildToolRepairRequest,
   compactToolContent,
   extractImageRequest,
@@ -22,6 +24,15 @@ const {
   forcedModelRoutingResponse,
   isModelRoutingRequest,
 } = require("./routing.cjs");
+
+test("uses active capacity instead of the optional long context tier", () => {
+  assert.equal(providerContextWindow({ context_length: "1000000", context_window: 1000000, max_output_tokens:128000 }), 1000000);
+  assert.equal(providerContextWindow({ context_window: 272000, max_context_window: 872000 }), 272000);
+  assert.equal(providerContextWindow({ context_window: 500000, max_input_tokens: 272000 }), 272000);
+  assert.equal(providerContextWindow({ context_window: -1, max_context_window: "bad" }), null);
+  assert.equal(contextForModel({id:"missing"}, {missing:256000}), 256000);
+  assert.equal(contextForModel({id:"missing"}, {}), 128000);
+});
 
 test("intercepts only RLab automatic model-routing calls", () => {
   assert.equal(
@@ -55,6 +66,15 @@ test("verifies the gateway from Accio's own startup log", () => {
     message: "[Gateway] Config: gatewayBaseUrl=http://127.0.0.1:8787, ADK_EMPID=undefined",
     timestamp: since + 1000,
   });
+});
+
+test("uses recent successful Work 0.42 calls when the startup line has rolled out", () => {
+  const url = "http://127.0.0.1:8787";
+  const trace = JSON.stringify({ name: "adk.llm.call", status: "ok", startTime: 1234,
+    input: { gatewayBaseUrl: url + "/api/adk/llm" } });
+  assert.equal(findGatewayStatus(trace, 0, url)?.verified, true);
+  assert.equal(findGatewayStatus(trace, 0, url + "0")?.verified, false);
+  assert.equal(findGatewayStatus(trace, 1235, url), null);
 });
 
 test("recognizes Alibaba official account authorization after startup preflight", () => {
