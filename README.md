@@ -2,7 +2,7 @@
 
 Accio Switch 是 Windows 上的本地模型桥接工具。它在 Accio Work 和 OpenAI 兼容接口之间转换聊天、模型列表和流式响应，让 Accio Work 可以使用自己配置的模型。账号登录、授权和非模型业务请求仍由 Accio 官方服务处理。
 
-这个 fork 基于 [xyh9949/Accio-Switch v0.4.6](https://github.com/xyh9949/Accio-Switch/releases/tag/v0.4.6)，适配代码在 [work-0.42](https://github.com/qisha0/Accio-Switch/tree/work-0.42) 分支。感谢上游作者和贡献者提供原始实现。
+这个 fork 基于 [xyh9949/Accio-Switch v0.4.6](https://github.com/xyh9949/Accio-Switch/releases/tag/v0.4.6)，适配代码在 `main` 分支。感谢上游作者和贡献者提供原始实现。
 
 | 项目 | 版本与范围 |
 | --- | --- |
@@ -29,7 +29,7 @@ Accio Switch 是 Windows 上的本地模型桥接工具。它在 Accio Work 和 
 在 PowerShell 运行以下命令。示例假定上游 EXE 已下载到 Windows 的 Downloads 目录，7-Zip 安装在 Program Files。
 
 ```powershell
-git clone --branch work-0.42 https://github.com/qisha0/Accio-Switch.git
+git clone https://github.com/qisha0/Accio-Switch.git
 Set-Location Accio-Switch
 npm.cmd ci --ignore-scripts --legacy-peer-deps --omit=dev --cache .\.npm-cache --replace-registry-host=always --registry=https://registry.npmjs.org
 npm.cmd test
